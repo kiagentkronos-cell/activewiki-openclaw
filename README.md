@@ -13,7 +13,7 @@ Without ActiveWiki, an agent knows what you discussed last week — but nothing 
 
 **With ActiveWiki:** Every `memory_search` automatically queries:
 - ✅ Session history (built-in)
-- ✅ Your wiki — semantic vector search across all documents
+- ✅ Your wiki — hybrid search (semantic vector + FTS5 keyword, RRF-fused) across all documents
 - ✅ Knowledge graph — entities, relationships, communities
 
 Zero manual prompting required.
@@ -54,7 +54,8 @@ It checks the index database, table counts, inbox backlog, search cache freshnes
 
 ## Features
 
-### Semantic Vector Search
+### Hybrid Search (Vector + FTS5 Keyword)
+- **Hybrid retrieval** (default path): the vector Top-20 and an FTS5/bm25 Top-20 (Match cascade phrase → AND → OR, German stopwords filtered, `unicode61 remove_diacritics 2`) are fused with Reciprocal Rank Fusion (k=60) — benchmarked clearly above pure vector search on exact-term and paraphrase queries, 0 regressions. The FTS index lives in its own sidecar file (`vectordb/search.fts.sqlite`, gitignored, rowid = chunks.id) — `index.sqlite` and its mmap cache stay untouched. It is reconciled incrementally at the end of every `build` and can be rebuilt anytime with `vectordb.py fts-backfill`. Scope filters apply on both paths. Rollback: `--no-hybrid` (CLI) or `NO_HYBRID=1` (env) forces the pure-vector path; a missing sidecar or any FTS error falls back to it automatically — search never breaks because of FTS.
 - Embed all wiki documents using Ollama (bge-m3)
 - Automatic chunking with Docling for PDFs and DOCX files
 - Over-fetching with relevance scoring for optimal context window usage
@@ -184,7 +185,7 @@ mkdir -p serve && ln -sfn ../output/graph_latest.html serve/graph_latest.html
 
 You install ActiveWiki into an agent that holds read access to your knowledge base, so treat the install path like any other supply chain:
 
-- **Pin the exact version.** Install `@kiagentkronos-cell/activewiki@1.1.10`, never `latest`. Update channels are an attack vector — a compromised release lands in every unpinned install at once. Check the published version (and its provenance) before each bump.
+- **Pin the exact version.** Install `@kiagentkronos-cell/activewiki@1.1.11`, never `latest`. Update channels are an attack vector — a compromised release lands in every unpinned install at once. Check the published version (and its provenance) before each bump.
 - **Allowlist plugins.** In `openclaw.json`, keep an explicit `plugins.allow` list so only reviewed plugins load — a stray or renamed package in the plugins directory then stays inert.
 - **Review before linking.** `openclaw plugins install --link .` points at a working tree: review `git log`/`git diff` of that checkout first, and re-review before every `git pull` there.
 - **Health-check after updates.** `python3 scripts/vectordb.py status` confirms database integrity and endpoint reachability after any upgrade.

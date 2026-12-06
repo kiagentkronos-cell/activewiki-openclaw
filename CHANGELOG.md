@@ -5,6 +5,44 @@ All notable changes to the ActiveWiki project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.11] - 2026-12-06
+
+### Added
+- **Hybrid search (FTS5 sidecar + RRF fusion)** (`scripts/vectordb.py`) —
+  the default `search` path now fuses the vector Top-`HYBRID_POOL` (20) with
+  an FTS5/bm25 keyword Top-20 using Reciprocal Rank Fusion (`RRF_K` = 60).
+  Keyword path: Match cascade phrase → AND → OR (AND/OR without a small
+  German stopword list, tokens shorter than 3 chars dropped), tokenizer
+  `unicode61 remove_diacritics 2`. Scope filters apply on **both** paths
+  (FTS rowid == chunks.id, `_filter_ids_by_scope`). Benchmark basis:
+  clearly higher Top-5 hit rate than pure vector search (exact-term +
+  paraphrase query sets), 0 regressions.
+- **FTS5 sidecar** `vectordb/search.fts.sqlite` (`FTS_PATH`) — its own file
+  next to the vector index, NOT inside `index.sqlite` (the main index and
+  its mmap cache stay byte-for-byte untouched). Kept in step by an
+  idempotent incremental reconciliation (`_fts_reconcile`) at the end of
+  every vector build; failures are never fatal (warn + vector-only
+  degradation). New subcommand `vectordb.py fts-backfill` builds/repairs
+  the sidecar from the chunks table and reports `{added, removed, chunks,
+  fts_rows, in_sync}`.
+- **Rollback switches** — `--no-hybrid` (CLI) or `NO_HYBRID=1` (env,
+  1/true/yes/on) force the pure-vector path; a missing/empty sidecar or any
+  exception in the hybrid path fall back to it automatically. The fallback
+  is bit-identical to the pre-1.1.11 search (verified with a side-by-side
+  fixture run against the previous code).
+- **Hybrid tests** (`scripts/test_hybrid_search.py`, 13 cases on temp DBs,
+  mocked embeddings — no LLM/network): reconcile insert/idempotency/delete,
+  Match cascade + stopword/quote handling, FTS scope filter, RRF order,
+  `fts-backfill` report, NO_HYBRID switch, legacy equivalence of the
+  pure-vector path, end-to-end RRF reordering + scope filtering, `"rrf"`
+  field present only on the hybrid path.
+
+### Changed
+- **`search()` signature** — optional `hybrid: bool | None = None` keyword
+  (None = env/auto, False = force vector path); positional callers are
+  unaffected. Hybrid result rows additionally carry `"rrf"` (fusion score,
+  6 decimals); `"score"` stays the raw vector score on every path.
+
 ## [1.1.10] - 2026-10-22
 
 ### Added

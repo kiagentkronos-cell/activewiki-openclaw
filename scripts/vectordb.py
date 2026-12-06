@@ -116,6 +116,20 @@ DB_PATH = db_path(_CONFIG)
 SCOPES_CONFIG = scopes_config_path(_CONFIG)
 SCOPES = _SCOPES
 
+# ── Hybrid Search (FTS5 sidecar + RRF fusion) ──
+# Parameters are benchmark-verified: unicode61 tokenizer with
+# remove_diacritics 2 (porter stemming: no benefit), bm25 ranking, RRF k=60,
+# pool of 20 candidates per list, Top-5 output. The FTS index lives in its
+# OWN file next to the vector index — NOT inside index.sqlite (the main
+# index file and its mmap cache stay byte-for-byte untouched; migration
+# risk). FTS rowid == chunks.id, so scope filters join back to the chunks
+# table.
+FTS_PATH = DB_PATH.with_name("search.fts.sqlite")
+FTS_TABLE = "chunks_fts"
+FTS_TOKENIZER = "unicode61 remove_diacritics 2"
+RRF_K = 60
+HYBRID_POOL = 20
+
 # ── Vector Embedding Config (from activewiki.json) ──
 EMBED_MODEL = os.environ.get("ACTIVEWIKI_EMBED_MODEL", embed_model(_CONFIG))
 OLLAMA_URL = os.environ.get("OLLAMA_URL", ollama_url(_CONFIG, "embeddings"))
@@ -2317,6 +2331,19 @@ def build_vectors() -> int:
         log("inc", " no new or changed chunks to embed")
 
     conn.commit()
+
+    # Keep the FTS5 sidecar in step with the chunk table (hybrid search).
+    # The reconciliation is idempotent and covers every insert/delete this
+    # run performed. A sidecar failure is never fatal: search transparently
+    # degrades to pure vector until a successful `fts-backfill`.
+    try:
+        fts_added, fts_removed = _fts_reconcile(conn)
+        if fts_added or fts_removed:
+            log("done", f" fts sidecar: +{fts_added} -{fts_removed} → {FTS_PATH.name}")
+    except Exception as exc:
+        log("warn", f"fts sidecar reconcile failed ({exc}); hybrid search "
+            "degrades to vector-only until `vectordb.py fts-backfill`", stderr=True)
+
     conn.close()
 
     skip_note = f" (failed {embed_failed})" if embed_failed else ""
@@ -4182,11 +4209,199 @@ def resolve_scopes_from_session_key(session_key: str) -> tuple[list[str], str]:
     return list(default.get("scopes") or ["public"]), "default"
 
 
+# ═══════════════════════════════════════════════════════════════════
+#  Hybrid Search: FTS5 sidecar + RRF fusion
+#  Benchmark basis: FTS5/bm25 alone and the RRF fusion beat the pure
+#  vector path on exact-term and paraphrase queries, with 0 regressions
+#  in the benchmark set (Top-5 hit rate).
+#  Rollback: NO_HYBRID=1 (env) or --no-hybrid (CLI) → pure vector path.
+#  A missing/empty sidecar or any exception in the hybrid path also
+#  falls back to the exact legacy vector behaviour, so search never
+#  breaks because of FTS.
+# ═══════════════════════════════════════════════════════════════════
+
+# Small German stopword list: prevents the OR fallback from being
+# dominated by "der/die/und/ist" bm25 collisions on paraphrases. Without
+# the list the OR path was measurably harmful.
+_FTS_STOP = frozenset("""der die das den dem des ein eine einen einer einem und oder aber
+auch als wenn dass dies diese dieser jenes welcher welche welches wer wie wo
+was dem im ins am an auf aus bei mit nach zu zur zum über um unter vor
+hinter ist sind sei war waren wird werden wurde man ihr ihre ihrer sein seine
+es er sie uns euch mir dir ihm ihnen Ihnen ob nicht kein keine noch schon
+mal bloß etwa sehr mehr weniger zwischen durch für von in""".split())
+
+
+def _hybrid_disabled() -> bool:
+    """True when the rollback switch NO_HYBRID is set (1/true/yes/on)."""
+    return os.environ.get("NO_HYBRID", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _fts_connect(create: bool = False) -> sqlite3.Connection | None:
+    """Open the FTS sidecar. Returns None when the file is absent (unless
+    create=True, which also creates the file and the virtual table)."""
+    if not FTS_PATH.exists() and not create:
+        return None
+    FTS_PATH.parent.mkdir(exist_ok=True)
+    conn = sqlite3.connect(FTS_PATH)
+    if create:
+        conn.execute(
+            f"CREATE VIRTUAL TABLE IF NOT EXISTS {FTS_TABLE}"
+            f" USING fts5(content, tokenize='{FTS_TOKENIZER}')"
+        )
+        conn.commit()
+    return conn
+
+
+def _fts_reconcile(conn: sqlite3.Connection) -> tuple[int, int]:
+    """Bring the FTS sidecar in line with the chunks table.
+
+    Incremental (only the id-set difference is touched) and idempotent
+    (running it twice is a no-op). Returns (rows_added, rows_removed).
+    """
+    fts = _fts_connect(create=True)
+    try:
+        want = {r[0] for r in conn.execute("SELECT id FROM chunks")}
+        have = {r[0] for r in fts.execute(f"SELECT rowid FROM {FTS_TABLE}")}
+        missing = sorted(want - have)
+        stale = sorted(have - want)
+        batch = 500
+        for start in range(0, len(stale), batch):
+            chunk = stale[start:start + batch]
+            fts.execute(
+                f"DELETE FROM {FTS_TABLE} WHERE rowid IN "
+                f"({','.join('?' * len(chunk))})", chunk)
+        for start in range(0, len(missing), batch):
+            chunk = missing[start:start + batch]
+            rows = conn.execute(
+                f"SELECT id, content FROM chunks WHERE id IN "
+                f"({','.join('?' * len(chunk))})", chunk).fetchall()
+            fts.executemany(
+                f"INSERT OR REPLACE INTO {FTS_TABLE}(rowid, content) VALUES (?, ?)",
+                rows)
+        fts.commit()
+        return len(missing), len(stale)
+    finally:
+        fts.close()
+
+
+def cmd_fts_backfill() -> dict:
+    """CLI: build/repair the FTS sidecar from the current chunks table."""
+    if not DB_PATH.exists():
+        raise SystemExit(f"no index at {DB_PATH} - run `vectordb.py build` first")
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    try:
+        added, removed = _fts_reconcile(conn)
+        total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    finally:
+        conn.close()
+    fts = _fts_connect()
+    total_fts = fts.execute(f"SELECT COUNT(*) FROM {FTS_TABLE}").fetchone()[0] if fts else 0
+    if fts:
+        fts.close()
+    return {
+        "fts_path": str(FTS_PATH),
+        "added": added,
+        "removed": removed,
+        "chunks": total_chunks,
+        "fts_rows": total_fts,
+        "in_sync": total_fts == total_chunks,
+    }
+
+
+def _fts_match_variants(query: str) -> list[str]:
+    """FTS5 Match cascade: phrase → AND → OR (AND/OR without stopwords).
+    First variant with >= 1 hit wins."""
+    safe = query.replace('"', '""')
+    tokens = re.findall(r"\w+", query, flags=re.UNICODE)
+    tokens = [t for t in tokens if t.lower() not in _FTS_STOP and len(t) > 2]
+    tokens = [t.replace('"', '""') for t in tokens]
+    out = [f'"{safe}"']
+    if tokens:
+        and_q = " AND ".join(f'"{t}"' for t in tokens)
+        or_q = " OR ".join(f'"{t}"' for t in tokens)
+        if and_q != out[0]:
+            out.append(and_q)
+        if or_q != out[0]:
+            out.append(or_q)
+    return out
+
+
+def _filter_ids_by_scope(ids: list[int], allowed_scopes: list[str]) -> set[int]:
+    """Keep only chunk ids whose scope is allowed (FTS rowid = chunks.id)."""
+    if not ids:
+        return set()
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    try:
+        placeholders = ",".join("?" * len(ids))
+        scope_ph = ",".join("?" * len(allowed_scopes))
+        return {r[0] for r in conn.execute(
+            f"SELECT id FROM chunks WHERE id IN ({placeholders}) "
+            f"AND scope IN ({scope_ph})", (*ids, *allowed_scopes))}
+    finally:
+        conn.close()
+
+
+def _fts_search(query: str, pool: int, allowed_scopes: list[str] | None) -> list[int]:
+    """Top-`pool` chunk ids by bm25 via the Match cascade, scope-filtered."""
+    fts = _fts_connect()
+    if fts is None:
+        return []
+    try:
+        # Oversample so the scope filter can still leave `pool` candidates.
+        limit = max(3 * pool, 60)
+        for match in _fts_match_variants(query):
+            try:
+                rows = fts.execute(
+                    f"SELECT rowid FROM {FTS_TABLE} WHERE {FTS_TABLE} MATCH ? "
+                    "ORDER BY rank LIMIT ?", (match, limit)).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            ids = [r[0] for r in rows]
+            if not ids:
+                continue
+            if allowed_scopes:
+                keep = _filter_ids_by_scope(ids, allowed_scopes)
+                ids = [i for i in ids if i in keep]
+                if not ids:
+                    # This variant only hits outside the scope → next variant.
+                    continue
+            return ids[:pool]
+        return []
+    finally:
+        fts.close()
+
+
+def _rrf_fuse(lists: list[list[int]]) -> list[tuple[int, float]]:
+    """Reciprocal Rank Fusion (k=RRF_K) over ranked id lists, desc by score."""
+    scores: dict[int, float] = {}
+    for lst in lists:
+        for rank, _id in enumerate(lst, start=1):
+            scores[_id] = scores.get(_id, 0.0) + 1.0 / (RRF_K + rank)
+    return sorted(scores.items(), key=lambda x: -x[1])
+
+
 def search(
     query: str,
     k: int = 5,
     allowed_scopes: list[str] | None = None,
+    hybrid: bool | None = None,
 ) -> list[dict]:
+    """Scope-aware hybrid search: vector + FTS5 (bm25) fused with RRF.
+
+    Backward-compatible output: same signature (plus optional `hybrid`),
+    same list of dicts (meta fields + "score"). "score" is always the raw
+    vector score; hybrid results additionally carry "rrf" (fusion score).
+
+    Default path (hybrid): RRF (k=RRF_K) over the vector Top-`HYBRID_POOL`
+    and the FTS Top-`HYBRID_POOL` (both scope-filtered), top-k from the
+    fusion.
+
+    Rollback: NO_HYBRID=1 (Env) or hybrid=False / --no-hybrid (CLI) →
+    pure-vector ranking by cosine score. A missing/empty sidecar, an empty
+    FTS result list, or ANY exception in the hybrid path also falls back to
+    that exact vector behavior, so search never breaks because of FTS.
+    The vector path ranks purely by cosine (no entity/label reranking).
+    """
     if not DB_PATH.exists():
         raise SystemExit(f"no index at {DB_PATH} - run `vectordb.py build` first")
     vecs, meta = load_index(allowed_scopes)
@@ -4205,6 +4420,35 @@ def search(
         row["content"] = _fetch_contents([m["id"]]).get(m["id"], "")
         return row
 
+    # ── Hybrid path: FTS5 top pool + vector top pool → RRF fusion ──
+    hybrid_wanted = (not _hybrid_disabled()) if hybrid is None else hybrid
+    if hybrid_wanted and FTS_PATH.exists():
+        try:
+            id_to_pos = {m["id"]: i for i, m in enumerate(meta)}
+            pool_n = min(len(meta), HYBRID_POOL)
+            vec_pos = np.argsort(-scores, kind="stable")[:pool_n]
+            vec_ids = [meta[int(i)]["id"] for i in vec_pos]
+            fts_ids = _fts_search(query, pool_n, allowed_scopes)
+            if fts_ids:
+                fused = _rrf_fuse([vec_ids, fts_ids])
+                results = []
+                for cid, rrf_score in fused[:k]:
+                    i = id_to_pos.get(cid)
+                    if i is None:
+                        continue  # Guard: id outside this scope — cannot happen
+                    results.append({
+                        **_row(i),
+                        "score": float(scores[i]),
+                        "rrf": round(rrf_score, 6),
+                    })
+                if results:
+                    return results
+        except Exception as exc:
+            log("warn", f"hybrid search failed ({exc}); falling back to pure vector", stderr=True)
+
+    # ── Pure vector path (legacy, unchanged by the hybrid port) ──
+    # Ranking is bit-identical to the pre-hybrid search: same argsort over
+    # the same cosine scores, same result dict shape (no "rrf" field).
     top = np.argsort(-scores)[:k]
     return [{**_row(int(i)), "score": float(scores[i])} for i in top]
 
@@ -6474,7 +6718,13 @@ def main() -> int:
         "--scopes",
         help="Comma-separated list of scopes to search (default: all). Ignored when --session-key is set.",
     )
+    sp_search.add_argument(
+        "--no-hybrid", action="store_true",
+        help="force the pure-vector path (equivalent to NO_HYBRID=1)",
+    )
     sub.add_parser("stats", help="Show index statistics")
+    sub.add_parser("fts-backfill",
+                   help="Build/repair the FTS5 sidecar (search.fts.sqlite) from the chunks table")
 
     sp_status = sub.add_parser("status",
                                help="System health check (DB, caches, inbox, endpoints)")
@@ -6636,7 +6886,8 @@ def main() -> int:
                 source = "all"
             else:
                 source = "scopes-flag"
-        results = search(args.query, args.k, allowed)
+        results = search(args.query, args.k, allowed,
+                         hybrid=(False if getattr(args, "no_hybrid", False) else None))
         if args.json:
             print(json.dumps(results, indent=2, ensure_ascii=False))
         else:
@@ -6649,6 +6900,9 @@ def main() -> int:
 
     elif args.cmd == "stats":
         print(json.dumps(stats(), indent=2, ensure_ascii=False))
+
+    elif args.cmd == "fts-backfill":
+        print(json.dumps(cmd_fts_backfill(), indent=2, ensure_ascii=False))
 
     elif args.cmd == "status":
         return cmd_status(as_json=args.json)
